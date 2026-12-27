@@ -1,0 +1,79 @@
+LAP  /  ThinkPad T495
+Say “Hey Lap”, “Wake up Lap” or “Lap”, wait for Listening, then use short phrases.
+
+TAMIL      மணி என்ன | பேட்டரி எவ்வளவு | குரோம் திற | பணியிடம் ஏழு | சத்தம் ஐம்பது | நன்றி
+DEVICES    Sound on/off | Sound 40 | Brightness 60 | Brightness up by 5
+RADIOS     Wi-Fi on/off | Turn on Bluetooth | Bluetooth off
+SESSION    Lock screen (immediate) | Power down → yes, power down my laptop | Reboot → yes, reboot my laptop
+           Confirm with yes, okay, do it or confirm. Say no or cancel to decline.
+
+GESTURES   Gestures | Three finger swipe up | Four finger down and hold | Gesture for minimize all
+KEYS       Screenshot key | Shortcut for Chrome | How do I take a screenshot? | What does Win D do?
+DISCOVER   App help | Workspace help | Shortcut help | Laptop help
+CATEGORIES Coding apps | Study apps | Design apps | Chat apps | Media apps
+           Gaming apps | Phone apps | System apps
+MENUS      Window switcher | Find files | Emoji | Symbols | Shortcut menu
+QUICK      Disk space | Phone mirror here | Heroic three | Anti Gravity two
+APP NAME   Chrome → Which workspace? → seven / here / next / new / cancel
+DIRECT     Chrome seven | Spotify 4 | Notes here | Terminal 2
+SHORT      Sound 35 | Light 50 | Sound up | Pause | Play | Next song
+           Battery | Heat | RAM | WiFi | Left | Next | Back | Restore
+TRUST      First command verified. Anyone nearby can give ordinary commands until 60 seconds idle or “stop”.
+           Shutdown, reboot, close and clear workspace require verification. Online follow-up audio goes to Groq.
+FOLLOW UP  Where is it? | Switch to it | Tell me more | Clear memory
+MULTIPLE   Light 40 and sound 25 | Chrome 2 then Spotify 4
+POWER      Power status | Battery saver | Performance mode | Automatic power
+ROUTINES   Good morning | Start coding | Study routine | Good evening | Finish work
+CUSTOM     Save routine class as Chrome 2 and notes 3 → Class routine
+LIST       lap --routines
+
+APPS     Open Spotify on workspace four | Launch OBS | Open Android Studio
+         Open WhatsApp | Open calculator | Open slides | Open Downloads
+         Where is Brave? | Switch to Brave | List apps | Refresh apps
+FIND     Search Google for ... | Search YouTube for ... | Search GitHub for ...
+GESTURES   Gestures | Three finger swipe up | Four finger down and hold | Gesture for minimize all
+KEYS     Shortcut for scratchpad | What's the shortcut for Chrome?
+DESK     Next workspace | Previous workspace | New workspace | Last workspace
+         Go to workspace seven | What is on workspace four? | Current workspace
+         Focus left/right/up/down | Toggle floating | Toggle scratchpad
+         Move this window to workspace two | Send this window to scratchpad
+         Open control wheel | Open workspace picker | Open app launcher
+BUBBLES  Minimize this window | Minimize other windows | Show desktop
+         Minimize all windows | Restore all windows
+LAPTOP   Battery health | System status | GPU status | Wi-Fi status
+         CPU usage | RAM usage | CPU temperature
+         Bluetooth status | Current brightness | Current volume
+         Lower brightness by ten percent | Raise volume by five percent
+         Set volume to 30 percent | Mute | Unmute
+MEDIA    What's playing? | Pause music | Resume music | Next/previous track
+MODES    Focus mode | Study mode | Night mode | Movie mode | Normal mode
+SCREEN   Read my screen | Summarize my screen
+TERMINAL lap --apps | lap --keys | lap --commands | lap --refresh-apps
+
+LEARN    Teach works best seven means workspace seven | List corrections
+         Forget phrase works best seven
+WINDOWS  Chrome seven reuses a matching window on seven | Open another Chrome seven
+ADVICE   Battery advice | Battery estimate
+ALERTS   Alerts on | Alerts off | Battery alert at 25 | Temperature alert at 85
+         Alerts default off. Setting a threshold enables both alerts.
+REMIND   Remind me in ten minutes to stretch | List reminders | Cancel reminder one
+         Runs while LAP wake service is enabled and unlocked. Overdue reminders wait for unlock.
+CHAT     After a reply, keep talking without another wake word. Say thanks, okay, sorry, stop listening, all done or goodbye to return to standby.
+WINDOWS  Close Chrome (immediate) | Close this window
+         Minimize Chrome | Minimize Chrome on workspace four | List minimized apps
+         Restore Chrome | Restore app | Restore all | Minimize all
+         If several windows match, focus one or select its bubble.
+CLEAR    Clear workspace | Clear workspace seven → deselect apps to keep → Close selected
+BUBBLES  Minimize workspace → move the current workspace into bubbles without closing apps
+SELECT   Explain me this | Explain this | Select this → ask a question | Read it back | Forget selection
+         Drag over English text. Esc cancels. Follow-up selection context lasts three minutes in a voice session.
+
+THINKPAD   Laptop overview | Charging status | Battery health | Free RAM | Uptime
+           Audio status | Mic status | Screen resolution | Gesture help | Date
+KEYBOARD   Keyboard light off / low / high | Keyboard light status
+WINDOWS    Current app | Workspace overview | Make this window wider / narrower / taller / shorter
+           Maximize window | Full screen | Exit full screen | Pin window | Unpin window
+DESKTOP    Clipboard history | Screenshot | Freeze and snip | Full screenshot | Scan text
+           Color picker | Theme picker | Wallpaper picker | Animation picker | Game launcher
+SOUND      Louder | Quieter | Sound up by ten | Notifications off / on | Notification status
+COMBINE    Battery health and disk space | Keyboard light low then brightness 35

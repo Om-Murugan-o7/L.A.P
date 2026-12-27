@@ -1,0 +1,314 @@
+#!/usr/bin/python
+import json,socket,os,sys,time,runpy,fcntl,datetime
+from pathlib import Path
+from collections import deque
+from math import pi,tau,sin,cos
+lib=runpy.run_path(str(Path.home()/'.local/bin/hypr-bubble'))
+Gtk,Gdk,GLib,cairo,Layer=[lib[k] for k in ('Gtk','Gdk','GLib','cairo','Layer')]
+root=Path('/sys/class')
+def read(p):
+    try:return p.read_text().strip()
+    except OSError:return ''
+def num(p):
+    s=read(p)
+    return int(s) if s.isdigit() else None
+def palette():
+    accent,_,bg,fg,highlight,_=lib['theme_palette']()
+    return accent,bg,fg,highlight
+
+class Stats:
+    def __init__(self):
+        self.colors=palette()
+        self.state='idle'
+        self.started=time.monotonic()
+        self.level=None
+        self.cpu=self.net=None
+        self.traces=[deque([0]*26,maxlen=26) for _ in range(2)]
+        self.rx=deque([0]*34,maxlen=34)
+        self.tx=deque([0]*34,maxlen=34)
+        self.workspace=1
+        self.temp=next((p/'temp1_input' for p in (root/'hwmon').glob('hwmon*') if read(p/'name') in ('k10temp','coretemp')),None)
+        self.gpu=next((root/'drm').glob('card*/device/gpu_busy_percent'),None)
+        self.bat=next((root/'power_supply').glob('BAT*'),None)
+        self.sample()
+    def sample(self):
+        now=time.monotonic()
+        v=list(map(int,read(Path('/proc/stat')).splitlines()[0].split()[1:9]))
+        total,idle=sum(v),sum(v[3:5])
+        load=None if self.cpu is None else 100*(1-(idle-self.cpu[1])/max(1,total-self.cpu[0]))
+        self.cpu=total,idle
+        mem={l.split(':')[0]:int(l.split()[1]) for l in read(Path('/proc/meminfo')).splitlines()}
+        self.loads=[load,num(self.gpu) if self.gpu else None,100*(1-mem['MemAvailable']/mem['MemTotal'])]
+        for q,v in zip(self.traces,self.loads):q.append(v or 0)
+        disk=os.statvfs(Path.home())
+        self.free=disk.f_bavail*disk.f_frsize/2**30
+        self.space=1-disk.f_bavail/max(1,disk.f_blocks)
+        self.uptime=int(float(read(Path('/proc/uptime')).split()[0]))
+        self.heat=num(self.temp) if self.temp else None
+        self.power=num(self.bat/'capacity') if self.bat else None
+        self.charging=self.bat and read(self.bat/'status')=='Charging'
+        rows=[l.split(':')[1].split() for l in read(Path('/proc/net/dev')).splitlines()[2:] if l.split(':')[0].strip()!='lo']
+        counts=[sum(int(row[i]) for row in rows) for i in (0,8)]
+        self.speed=[max(0,(x-y)/max(.1,now-self.net[0])/1024) for x,y in zip(counts,self.net[1])] if self.net else [0,0]
+        self.net=now,counts
+        self.rx.append(self.speed[0])
+        self.tx.append(self.speed[1])
+        return True
+
+from lap_orbital import render,warnings
+
+power=runpy.run_path(str(Path.home()/'.local/share/jarvis/power10.py'))
+def cadence(ac,capacity,heat=None):
+    budget=power['policy'](ac,capacity,heat,read(power['state']))
+    # Divisors of the built-in 60 Hz panel. Retain thermal and saver stops.
+    fps={'balanced':30,'performance':30,'battery':15,'warm':15,'saver':10}.get(budget.label,0)
+    return fps,budget.sample
+
+if __name__=='__main__':
+    disabled=Path.home()/'.config/desktop-hud.disabled'
+    if '--off' in sys.argv:
+        disabled.touch()
+        sys.exit()
+    if '--on' in sys.argv:
+        disabled.unlink(missing_ok=True)
+        import subprocess
+        subprocess.Popen([str(Path(__file__).resolve())])
+        sys.exit()
+    if disabled.exists():sys.exit()
+    runtime=Path(os.environ['XDG_RUNTIME_DIR'])/'hypr'/os.environ['HYPRLAND_INSTANCE_SIGNATURE']
+    endpoint=str(runtime/'core.sock')
+    states=('idle','listening','thinking','speaking')
+    if len(sys.argv)>1:
+        import argparse
+        parser=argparse.ArgumentParser()
+        parser.add_argument('state',choices=states+('demo','status','timing'))
+        parser.add_argument('level',type=float,nargs='?')
+        args=parser.parse_args()
+        if args.level is not None and (args.state!='speaking' or not 0<=args.level<=1):
+            parser.error('Only speaking accepts a level from 0 to 1')
+        with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as client:
+            client.settimeout(2)
+            client.bind('')
+            try:
+                client.sendto(json.dumps([args.state,args.level]).encode(),endpoint)
+                print(client.recv(128).decode())
+            except OSError:sys.exit('HUD unavailable. Run desktop-hud --on first.')
+        sys.exit()
+    lock=open(runtime/'desktop-hud.lock','w')
+    try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:sys.exit()
+    if not Gtk.init_check()[0] or not Layer.is_supported():sys.exit(1)
+    s=Stats()
+    import lap_orb
+    conversation=lap_orb.create(Gtk,Layer,GLib,cairo,s)
+    win=Gtk.Window();win.set_app_paintable(True);win.set_accept_focus(False)
+    win.set_visual(win.get_screen().get_rgba_visual())
+    Layer.init_for_window(win);Layer.set_namespace(win,'desktop-hud')
+    Layer.set_layer(win,Layer.Layer.BOTTOM);Layer.set_exclusive_zone(win,-1)
+    Layer.set_keyboard_mode(win,Layer.KeyboardMode.NONE)
+    for edge in (Layer.Edge.LEFT,Layer.Edge.RIGHT,Layer.Edge.TOP,Layer.Edge.BOTTOM):Layer.set_anchor(win,edge,True)
+    # GTK can reset the input region on map or resize.
+    win.input_shape_combine_region(cairo.Region())
+    def pass_input(widget,*args):
+        surface=widget.get_window()
+        if surface is not None:
+            surface.set_pass_through(True)
+            surface.input_shape_combine_region(cairo.Region(),0,0)
+    for signal in ('realize','map','size-allocate'):
+        win.connect_after(signal,pass_input)
+    base=None
+    paused=True
+    timer=None
+    alert_timer=None
+    interval=0
+    last_frame=0
+    motion_time=0.
+    frames=deque(maxlen=100)
+    due=0
+    def draw(w,c):
+        global base
+        width,height=w.get_allocated_width(),w.get_allocated_height()
+        if base is None or (base.get_width(),base.get_height())!=(width,height):
+            base=cairo.ImageSurface(cairo.FORMAT_ARGB32,width,height)
+            render(cairo.Context(base),width,height,s,0)
+        c.set_operator(cairo.OPERATOR_SOURCE)
+        c.set_source_surface(base);c.paint()
+        c.set_operator(cairo.OPERATOR_OVER)
+        k=min(width/1366,height/768)
+        if c.clip_extents()[0] < (width-1366*k)/2+1000*k:
+            render(c,width,height,s,motion_time,"spin")
+        if any(warnings(s)):
+            render(c,width,height,s,time.monotonic(),"alerts")
+        frames.append(time.monotonic())
+        return True
+    def read_workspace():
+        try:
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+                sock.settimeout(.08)
+                sock.connect(str(runtime/'.socket.sock'))
+                sock.sendall(b'j/activeworkspace')
+                s.workspace=json.loads(sock.makefile('rb').read()).get('id') or 1
+        except (OSError,ValueError):pass
+    def workspace_event(fd,condition):
+        global buffered,events
+        try:data=events.recv(65536)
+        except BlockingIOError:return True
+        except OSError:data=b''
+        if not data:
+            events.close();events=None
+            return False
+        *lines,buffered=(buffered+data).split(b'\n')
+        if any(line.startswith((b'workspacev2>>',b'activewindowv2>>',b'fullscreen>>')) for line in lines):
+            GLib.timeout_add(80,lambda:refresh() and False)
+        for line in lines:
+            if line.startswith(b'workspacev2>>'):
+                field=line.split(b'>>',1)[1].split(b',')[0]
+                if field.isdigit():
+                    s.previous,s.workspace=s.workspace,int(field)
+                    s.transition=time.monotonic()
+                    win.queue_draw()
+        return True
+    buffered=b''
+    read_workspace()
+    try:
+        events=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        events.connect(str(runtime/'.socket2.sock'))
+        events.setblocking(False)
+        GLib.io_add_watch(events.fileno(),GLib.PRIORITY_DEFAULT,GLib.IO_IN|GLib.IO_HUP,workspace_event)
+    except OSError:events=None
+    def alert_tick():
+        w,h=win.get_allocated_width(),win.get_allocated_height()
+        k=min(w/1366,h/768)
+        low,busy=warnings(s)
+        for enabled,x,y,W,H in [(low,1027,544,144,140),(busy,1080,99,252,70),(busy,1080,316,252,145)]:
+            if enabled:win.queue_draw_area(int((w-1366*k)/2+x*k),int((h-768*k)/2+y*k),int(W*k)+2,int(H*k)+2)
+        return True
+    def refresh():
+        global base,paused,timer,interval,due,last_frame,alert_timer
+        was_paused=paused
+        if disabled.exists():
+            Gtk.main_quit()
+            return False
+        try:
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+                sock.settimeout(.08)
+                sock.connect(str(runtime/'.socket.sock'))
+                sock.sendall(b'j/activewindow')
+                data=json.loads(sock.makefile('rb').read())
+            width,height=data.get('size',[0,0])
+            paused=width>.84*win.get_allocated_width() and height>.82*win.get_allocated_height()
+        except (OSError,ValueError):paused=False
+        now=time.monotonic()
+        if not paused and (was_paused or now>=due):
+            s.sample()
+            if was_paused or events is None:read_workspace()
+            fps,period=cadence(num(root/'power_supply/AC/online')==1,s.power,s.heat)
+            due=now+period-.1
+            if base is not None:
+                render(cairo.Context(base),base.get_width(),base.get_height(),s,0)
+            win.queue_draw()
+        else:
+            fps=0 if paused else interval
+        if not paused and any(warnings(s)):
+            if alert_timer is None:alert_timer=GLib.timeout_add(160,alert_tick)
+        elif alert_timer is not None:
+            GLib.source_remove(alert_timer)
+            alert_timer=None
+        if interval!=fps:
+            if timer is not None:win.remove_tick_callback(timer)
+            last_frame=0
+            timer=win.add_tick_callback(tick) if fps else None
+            interval=fps
+        return True
+    def tick(widget,clock):
+        global last_frame,motion_time
+        if not paused and interval:
+            now=clock.get_frame_time()
+            elapsed=now-last_frame
+            if elapsed < 1000000/interval-6000:return True
+            motion_time+=min(elapsed/1000000,1.5/interval) if last_frame else 1/interval
+            last_frame=now
+            w,h=win.get_allocated_width(),win.get_allocated_height()
+            k=min(w/1366,h/768)
+            for x,y,W,H in [(382,86,602,613),(31,274,300,181),(525,696,316,70)]:
+                win.queue_draw_area(int((w-1366*k)/2+x*k),int((h-768*k)/2+y*k),int(W*k)+2,int(H*k)+2)
+        return True
+    from gi.repository import Gio
+    pending=None
+    def recolor():
+        global base,pending
+        pending=None
+        colors=palette()
+        if colors!=s.colors:
+            s.colors=colors
+            base=None
+            win.queue_draw()
+        return False
+    def changed(monitor,file,other,event):
+        global pending
+        if any(f and f.get_basename()=='theme.css' for f in (file,other)):
+            if pending is not None:GLib.source_remove(pending)
+            pending=GLib.timeout_add(200,recolor)
+    folder=Path(os.getenv('XDG_CONFIG_HOME') or Path.home()/'.config')/'waybar'
+    try:
+        watcher=Gio.File.new_for_path(str(folder)).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES,None)
+        watcher.connect('changed',changed)
+    except GLib.Error:
+        GLib.timeout_add_seconds(5,lambda:recolor() or True)
+    # Local events only. No audio capture or polling.
+    channel=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
+    Path(endpoint).unlink(missing_ok=True)
+    channel.bind(endpoint)
+    os.chmod(endpoint,0o600)
+    channel.setblocking(False)
+    demo_timer=None
+    def set_state(state,level=None):
+        # Voice state drives only the conversation overlay.
+        s.state=state
+        s.level=level
+    def demo_step(sequence):
+        global demo_timer
+        set_state(sequence[0])
+        demo_timer=GLib.timeout_add(3500,demo_step,sequence[1:]) if len(sequence)>1 else None
+        return False
+    def receive(*_):
+        global demo_timer
+        try:
+            payload,addr=channel.recvfrom(16384)
+            state,level=json.loads(payload)
+            if state=='timing' and addr:
+                recent=[x for x in frames if time.monotonic()-x<3]
+                rate=(len(recent)-1)/(recent[-1]-recent[0]) if len(recent)>1 else 0
+                channel.sendto(f'paused={paused} target={interval} measured={rate:.1f} fps'.encode(),addr)
+                return True
+            if state=='conversation':
+                kind,text,ms=level
+                if kind in ('reset','you','reply') and isinstance(text,str) and 100<=ms<=60000:
+                    conversation(kind,text,ms)
+                return True
+            if state not in states+('demo','status'):return True
+            if level is not None and (state!='speaking' or not isinstance(level,(int,float)) or not 0<=level<=1):return True
+            if state!='status':
+                if demo_timer is not None:
+                    GLib.source_remove(demo_timer)
+                    demo_timer=None
+                if state=='demo':
+                    demo_timer=GLib.timeout_add(3000,demo_step,states[1:]+('idle',))
+                else:set_state(state,level)
+            if addr:channel.sendto(('demo scheduled' if state=='demo' else s.state).encode(),addr)
+        except (OSError,ValueError,TypeError):pass
+        return True
+    GLib.io_add_watch(channel.fileno(),GLib.PRIORITY_DEFAULT,GLib.IO_IN,receive)
+    win.connect('draw',draw)
+    win.show_all()
+    import lap_recovery
+    recovery_button=lap_recovery.install(Gtk,Layer,GLib,s)
+    GLib.timeout_add_seconds(1,refresh)
+
+    def startup_orb():
+        import subprocess
+        if subprocess.run(['systemctl','--user','is-active','--quiet','jarvis-wake.service']).returncode:
+            conversation('ready','READY',1860)
+        return False
+    GLib.timeout_add(350,startup_orb)
+    Gtk.main()

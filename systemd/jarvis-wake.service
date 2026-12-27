@@ -1,0 +1,15 @@
+[Unit]
+Description=LAP local wake phrase (requires voice enrollment)
+PartOf=graphical-session.target
+After=pipewire.service
+
+[Service]
+ExecStart=/usr/bin/python %h/.local/share/jarvis/wake_session.py
+Environment=OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+Restart=on-failure
+RestartSec=15
+Nice=5
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

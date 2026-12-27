@@ -1,0 +1,66 @@
+#!/usr/bin/python
+"""Receive clicks on the wallpaper layer only. Never grab the pointer or keyboard."""
+import fcntl, os
+from pathlib import Path
+import gi
+gi.require_version('Gtk','3.0')
+gi.require_version('GtkLayerShell','0.1')
+gi.require_foreign('cairo')
+import cairo
+from gi.repository import Gtk, Gdk, GLib, GtkLayerShell as Layer
+
+def open_wheel(window,event,monitor):
+    if event.type != Gdk.EventType.BUTTON_PRESS or event.button!=3 or event.state & (
+        Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK |
+        Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.MOD4_MASK | Gdk.ModifierType.SUPER_MASK):
+        return False
+    rect=monitor.get_geometry()
+    argv=[str(Path.home()/'.local/bin/desktop-wheel'),'--at',
+          str(rect.x+int(event.x)),str(rect.y+int(event.y))]
+    GLib.spawn_async(argv)
+    return True
+
+def clear(window,ctx):
+    ctx.set_operator(cairo.OPERATOR_CLEAR)
+    ctx.paint()
+    return True
+
+def add(display,monitor):
+    w=Gtk.Window()
+    w.set_visual(w.get_screen().get_rgba_visual())
+    w.set_app_paintable(True)
+    w.set_accept_focus(False)
+    w.set_focus_on_map(False)
+    Layer.init_for_window(w)
+    Layer.set_namespace(w,'desktop-right-click')
+    Layer.set_layer(w,Layer.Layer.BOTTOM)
+    Layer.set_monitor(w,monitor)
+    Layer.set_keyboard_mode(w,Layer.KeyboardMode.NONE)
+    Layer.set_exclusive_zone(w,-1)
+    for edge in (Layer.Edge.LEFT,Layer.Edge.RIGHT,Layer.Edge.TOP,Layer.Edge.BOTTOM):
+        Layer.set_anchor(w,edge,True)
+    w.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+    w.connect('draw',clear)
+    w.connect('button-press-event',open_wheel,monitor)
+    w.connect('map',lambda win:status.write_text('Mapped on desktop layer\n'))
+    windows[monitor]=w
+    w.show_all()
+
+def remove(display,monitor):
+    w=windows.pop(monitor,None)
+    if w: w.destroy()
+
+if __name__=='__main__':
+    runtime=Path(os.environ['XDG_RUNTIME_DIR'])/'hypr'/os.environ['HYPRLAND_INSTANCE_SIGNATURE']
+    lock=open(runtime/'desktop-right-click.lock','a')
+    try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError: raise SystemExit()
+    if not Gtk.init_check()[0] or not Layer.is_supported(): raise SystemExit(1)
+    status=runtime/'desktop-right-click.status'
+    windows={}
+    display=Gdk.Display.get_default()
+    display.connect('monitor-added',add)
+    display.connect('monitor-removed',remove)
+    for i in range(display.get_n_monitors()):
+        add(display,display.get_monitor(i))
+    Gtk.main()

@@ -1,0 +1,236 @@
+#!/usr/bin/python
+import os,sys,time,socket,json,subprocess,math
+preview = '--preview' in sys.argv
+if not preview:
+    endpoint=os.path.join(os.environ['XDG_RUNTIME_DIR'],'hypr',os.environ['HYPRLAND_INSTANCE_SIGNATURE'],'workspace-flash-v4.sock')
+    import fcntl
+    lock=open(endpoint+'.lock','a')
+    channel=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
+    try:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:
+        channel.sendto(b'show',endpoint)
+        sys.exit()
+    if os.path.exists(endpoint): os.unlink(endpoint)
+    channel.bind(endpoint)
+    channel.setblocking(False)
+
+import cairo
+def text(cr,string,y,height,width=None,font='Inter',bold=False,x=0,align=0):
+    cr.save()
+    cr.select_font_face(font,cairo.FONT_SLANT_NORMAL,cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+    cr.set_font_size(100)
+    e=cr.text_extents(string)
+    sy=height/max(1,e.height)
+    sx=width/max(1,e.width) if width else sy
+    cr.translate(x,y)
+    cr.scale(sx,sy)
+    cr.move_to(-e.x_bearing-e.width*(1-align)/2,-e.y_bearing-e.height/2)
+    cr.show_text(string)
+    cr.restore()
+
+import re
+from gi.repository import GLib
+import gi
+gi.require_version("Gdk","3.0")
+from gi.repository import Gdk
+
+def palette():
+    path=os.path.join(os.getenv('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),'waybar','theme.css')
+    try:
+        with open(path) as f:
+            colors=dict(re.findall(r'@define-color\s+([\w-]+)\s+([^;]+);',f.read()))
+    except OSError:
+        colors={}
+    def read(name,default):
+        value=colors.get(name,default).strip()
+        for _ in range(5):
+            if not value.startswith('@'): break
+            value=colors.get(value[1:],default).strip()
+        color=Gdk.RGBA()
+        if not color.parse(value): color.parse(default)
+        return color.red,color.green,color.blue
+    return read('main-bg','#000'),read('main-fg','#fff'),read('wb-act-bg','#eee')
+
+COLORS=palette()
+TAU=math.tau
+DURATION=1.48
+def paint_static(w,h,number,apps,clock,colors):
+    bg,fg,ac=colors
+    surface=cairo.ImageSurface(cairo.FORMAT_ARGB32,w,h)
+    c=cairo.Context(surface)
+    c.set_source_rgba(*bg,.83);c.paint()
+    c.translate(w/2,h/2)
+    k=min(w/1366,h/768)
+    c.scale(k,k)
+    glow=cairo.RadialGradient(0,0,12,0,0,345)
+    glow.add_color_stop_rgba(0,*ac,.16);glow.add_color_stop_rgba(1,*ac,0)
+    c.set_source(glow);c.paint()
+    def ink(a):c.set_source_rgba(*ac,a)
+    def line(x,y,u,v,thick=1):
+        c.set_line_width(thick);c.move_to(x,y);c.line_to(u,v);c.stroke()
+    ink(.18)
+    for x in range(-576,577,24):
+        for y in range(-240,241,24):
+            if x*x+y*y>205**2:c.rectangle(x,y,1.4,1.4)
+    c.fill()
+    for sign in (-1,1):
+        c.save();c.scale(sign,1)
+        ink(.6)
+        for y in (-42,42):
+            line(203,0,245,y)
+            line(245,y,442,y)
+            line(245,y,274,y,3)
+        for i in range(4):line(449+i*6,-42,454+i*6,-42,2)
+        c.arc(203,0,3.2,0,TAU);c.fill()
+        c.restore()
+    for r,a,thick in [(188,.23,1),(164,.35,1),(143,.7,1.4),(138,.18,1),(111,.18,1)]:
+        ink(a);c.set_line_width(thick);c.arc(0,0,r,0,TAU);c.stroke()
+    for i in range(120):
+        c.save();c.rotate(i*TAU/120)
+        major=i%5==0
+        ink(.95 if major else .46)
+        line(148,0,160 if major else 154,0,2 if major else 1)
+        c.restore()
+    ink(1)
+    text(c,'L . A . P',-235,13,90,'Inter',True)
+    text(c,'W O R K S P A C E',-66,10,130,'Inter',True)
+    text(c,'LOCAL TIME',-17,10,font='Inter',bold=True,x=-350)
+    text(c,'OPEN WINDOWS',-17,10,font='Inter',bold=True,x=350)
+    c.set_source_rgb(*fg)
+    text(c,str(number).zfill(2),4,79,width=min(175,max(109,len(str(number))*54)),font='Inter',bold=True)
+    text(c,clock,14,18,font='Inter',x=-350)
+    text(c,str(len(apps)).zfill(2),14,20,font='Inter',bold=True,x=350)
+    ink(1)
+    text(c,'C R E A T E D',75,9,88,'Inter',True)
+    for x in (-1,1):
+        line(x*61,-235,x*100,-235)
+        line(x*56,75,x*60,75,2)
+    summary='   /   '.join(dict.fromkeys(apps)) or 'No windows open'
+    if len(summary)>52:summary=summary[:49]+'…'
+    c.set_source_rgba(*fg,.94)
+    text(c,summary,232,13,width=min(500,8*len(summary)))
+    return surface
+
+def draw(cr,w,h,surface,t):
+    phase=min(1,t/.42)
+    fade=max(0,min(1,t/.14,(DURATION-t)/.26))
+    cr.save()
+    cr.set_source_surface(surface);cr.paint_with_alpha(fade)
+    cr.translate(w/2,h/2)
+    k=min(w/1366,h/768);cr.scale(k,k)
+    for r,count,span,thick,direction in [(176,6,.64,4,1),(182,6,.21,1.5,1),(128,3,.38,2,-1)]:
+        angle=direction*(.24*t-1.18*(1-phase)**3)
+        for i in range(count):
+            start=angle+TAU*i/count
+            end=start+TAU/count*span*(1-(1-phase)**3)
+            for width,opacity in [(thick+8,.06),(thick+3,.14),(thick,.97 if i%2==0 else .52)]:
+                cr.set_source_rgba(*COLORS[2],fade*opacity);cr.set_line_width(width)
+                cr.arc(0,0,r,start,end);cr.stroke()
+    cr.restore()
+
+if preview:
+    s=cairo.ImageSurface(cairo.FORMAT_ARGB32,1366,768)
+    c=cairo.Context(s)
+    c.set_source_rgb(*COLORS[0]);c.paint()
+    draw(c,1366,768,paint_static(1366,768,7,[],'5:59:12 PM',COLORS),.68)
+    s.write_to_png(sys.argv[sys.argv.index('--preview')+1])
+    sys.exit()
+
+import gi
+gi.require_foreign('cairo')
+gi.require_version('Gtk','3.0')
+gi.require_version('GtkLayerShell','0.1')
+from gi.repository import Gtk,GLib,GtkLayerShell as Layer
+
+def query(key):
+    return json.loads(subprocess.check_output(['hyprctl','-j',key],timeout=1))
+
+def info():
+    ws=query('activeworkspace')
+    names=[]
+    for app in query('clients'):
+        if app['workspace'].get('id')!=ws['id'] or not app.get('mapped',True) or app.get('hidden'):
+            continue
+        name=(app.get('class') or app.get('initialClass') or 'App').split('.')[-1]
+        names.append(name.replace('-',' ').title())
+    return ws['id'] if ws['id']>0 else ws['name'],names,time.strftime('%-I:%M:%S %p')
+
+class Flash:
+    def __init__(self):
+        w=self.window=Gtk.Window()
+        w.set_visual(w.get_screen().get_rgba_visual())
+        w.set_app_paintable(True)
+        w.set_accept_focus(False)
+        Layer.init_for_window(w)
+        Layer.set_namespace(w,'workspace-flash')
+        Layer.set_keyboard_mode(w,Layer.KeyboardMode.NONE)
+        Layer.set_layer(w,Layer.Layer.OVERLAY)
+        Layer.set_exclusive_zone(w,-1)
+        for edge in [Layer.Edge.LEFT,Layer.Edge.RIGHT,Layer.Edge.TOP,Layer.Edge.BOTTOM]:
+            Layer.set_anchor(w,edge,True)
+        # GTK can recalculate the input shape when a layer is sized or remapped.
+        w.set_focus_on_map(False)
+        w.input_shape_combine_region(cairo.Region())
+        for signal in ('realize','map','size-allocate'):
+            w.connect_after(signal,self.pass_input)
+        w.connect('draw',self.render)
+        self.tick=None
+        self.show()
+        GLib.io_add_watch(channel.fileno(),GLib.PRIORITY_DEFAULT,GLib.IO_IN,self.show)
+
+    @staticmethod
+    def pass_input(widget,*args):
+        surface=widget.get_window()
+        if surface is not None:
+            surface.set_pass_through(True)
+            surface.input_shape_combine_region(cairo.Region(),0,0)
+
+    def show(self,*args):
+        try:
+            while channel.recv(16): pass
+        except BlockingIOError:
+            pass
+        try:
+            global COLORS
+            COLORS=palette()
+            self.data=info()
+        except (ValueError,OSError,subprocess.SubprocessError,KeyError):
+            return True
+        self.last_frame=-1
+        self.art=None
+        self.start=time.monotonic()
+        self.window.show_all()
+        self.pass_input(self.window)
+        if self.tick is None:
+            self.tick=self.window.add_tick_callback(self.frame)
+        self.window.queue_draw()
+        return True
+
+    def frame(self,w,clock):
+        elapsed=time.monotonic()-self.start
+        if elapsed>=DURATION:
+            self.tick=None
+            w.hide()
+            self.art=None
+            return False
+        frame=int(elapsed*30)
+        if frame!=self.last_frame:
+            self.last_frame=frame
+            w.queue_draw()
+        return True
+
+    def render(self,w,cr):
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        width,height=w.get_allocated_width(),w.get_allocated_height()
+        if width<2 or height<2:return True
+        if self.art is None or self.art.get_width()!=width or self.art.get_height()!=height:
+            self.art=paint_static(width,height,*self.data,COLORS)
+        draw(cr,width,height,self.art,time.monotonic()-self.start)
+        return True
+
+if Gtk.init_check()[0] and Layer.is_supported():
+    flash=Flash()
+    Gtk.main()

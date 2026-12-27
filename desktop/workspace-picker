@@ -1,0 +1,314 @@
+#!/usr/bin/python
+"""HyDE workspace chooser. Only shown on request from the desktop wheel."""
+from pathlib import Path
+import json, os, re, runpy, subprocess, sys
+import gi
+gi.require_version("Gtk","3.0")
+gi.require_version("GtkLayerShell","0.1")
+from gi.repository import Gtk, Gdk, Gio, GLib, Pango, GtkLayerShell as Layer
+lib=runpy.run_path(str(Path.home()/'.local/bin/hypr-bubble'))
+query=lib['query']
+ERRORS=(ValueError,KeyError,subprocess.SubprocessError,OSError)
+
+def normal(ws):
+    return ws['id']!=0 and ws['name']!='special' and not ws['name'].startswith('special:')
+
+def snapshot():
+    current=query('activeworkspace')
+    work={ws['id']:[ws,{}] for ws in query('workspaces')+[current] if normal(ws)}
+    for client in query('clients'):
+        wid=client['workspace']['id']
+        if wid not in work or not client.get('mapped',True): continue
+        name=client.get('class') or client.get('initialClass') or 'Application'
+        work[wid][1].setdefault(name.casefold(),[name,0])[1]+=1
+    return current['id'],sorted(work.values(),key=lambda pair:(pair[0]['id']<0,pair[0]['id']))
+
+def target(ws):
+    return ws['id'] if ws['id']>0 else 'name:'+ws['name']
+
+def number(text):
+    value=text.strip()
+    return int(value) if re.fullmatch('[0-9]{1,10}',value) and 0<int(value)<2147483647 else None
+
+def css_for(palette):
+    a,ink,bg,fg,hover,_=[','.join(str(round(c*255)) for c in col) for col in palette]
+    return f"""
+    window#picker {{background:rgba({bg},.53);}}
+    #picker * {{color:rgb({fg}); font-family:Inter, sans-serif;}}
+    #picker scrolledwindow, #picker viewport {{background:transparent; border:none;}}
+    #picker button {{background:rgba({bg},.84); border:1px solid rgba({fg},.25);
+        border-radius:18px; padding:15px 18px; box-shadow:none; text-shadow:none;}}
+    #picker button:hover, #picker button:focus {{background:rgba({bg},.96);
+        border-color:rgb({hover}); box-shadow:inset 0 0 0 1px rgb({hover});}}
+    #picker button.slot, #picker button.slot:hover, #picker button.slot:focus {{
+        background:transparent; border:0; padding:0; box-shadow:none;}}
+    #picker .card {{background:rgba({bg},.84); border:1px solid rgba({fg},.25);
+        border-radius:18px; padding:15px 18px; transition:background-color 140ms ease-out, box-shadow 140ms ease-out;}}
+    #picker .card > border {{border:none;}}
+    #picker button.slot:hover .card, #picker button.slot:focus .card {{
+        background:rgba({bg},.96);border-color:rgb({hover});
+        box-shadow:inset 0 0 0 1px rgb({hover}),0 5px 8px rgba(0,0,0,.32);}}
+    #picker button.slot.current .card {{border-color:rgb({a});box-shadow:inset 0 0 0 2px rgb({a});}}
+    #picker button.slot.current:hover .card {{box-shadow:inset 0 0 0 2px rgb({a}),0 5px 8px rgba(0,0,0,.32);}}
+    #picker label {{font-size:15px;}}
+    #picker .title {{font-size:19px; font-weight:700;}}
+    #picker .tag {{font-size:11px;font-weight:600;color:rgb({ink});background:rgb({a});
+        padding:4px 9px;border-radius:14px;}}
+    #picker separator {{background:rgba({fg},.23);min-height:1px;}}
+    #picker .empty {{color:rgba({fg},.66);}}
+    #picker entry {{background:rgba({bg},.92);color:rgb({fg});border-radius:25px;
+        border:1px solid rgba({fg},.48);padding:6px 16px; font-size:16px;box-shadow:none;}}
+    #picker entry:focus {{border-color:rgb({a});}}
+    #picker #confirm {{background:rgba({bg},.96);padding:10px 16px;border-radius:20px;}}
+    #picker #confirm button {{padding:8px 14px;}}
+    #picker #confirm button.create, #picker #confirm button.create label {{background:rgb({a});color:rgb({ink});}}
+    """.encode()
+
+def line(text,style=None):
+    label=Gtk.Label(label=text,xalign=0)
+    if style: label.get_style_context().add_class(style)
+    label.set_ellipsize(Pango.EllipsizeMode.END)
+    label.set_max_width_chars(24)
+    return label
+
+def box(vertical=False,spacing=10):
+    return Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL,spacing=spacing)
+
+def app_index():
+    result={}
+    for app in Gio.AppInfo.get_all():
+        if not app.should_show(): continue
+        keys=[(app.get_id() or '').removesuffix('.desktop'),os.path.basename(app.get_executable() or '')]
+        if isinstance(app,Gio.DesktopAppInfo):keys.insert(0,app.get_startup_wm_class())
+        for key in keys:
+            if key: result.setdefault(key.casefold(),app)
+    return result
+
+def lift_card(button,face):
+    # Keep a stationary button around the animated card to prevent hover flicker.
+    face.set_margin_top(12)
+    height=0.0
+    tick=None
+    hovered=False
+    def changed(widget,old_flags):
+        nonlocal tick,hovered
+        active=bool(widget.get_state_flags() & Gtk.StateFlags.PRELIGHT)
+        if active==hovered: return
+        hovered=active
+        if tick is not None: widget.remove_tick_callback(tick)
+        start=GLib.get_monotonic_time()
+        initial=height
+        goal=11 if active else 0
+        def frame(w,clock):
+            nonlocal height,tick
+            t=min(1,(GLib.get_monotonic_time()-start)/(190000 if active else 150000))
+            ease=1+(t-1)**2*(2.4*t-1) if active else 1-(1-t)**3
+            height=initial+(goal-initial)*ease
+            offset=min(12,max(0,round(height)))
+            face.set_margin_top(12-offset)
+            face.set_margin_bottom(offset)
+            if t>=1: tick=None
+            return t<1
+        tick=widget.add_tick_callback(frame)
+    button.connect('state-flags-changed',changed)
+
+class Picker:
+    def __init__(self,power=None):
+        self.pending=None
+        self.confirmed=False
+        if power is None:
+            self.active,self.work=snapshot()
+            self.apps=app_index()
+        w=self.win=Gtk.Window()
+        w.set_name('picker')
+        w.set_visual(w.get_screen().get_rgba_visual())
+        Layer.init_for_window(w)
+        Layer.set_namespace(w,'hyde-workspace-picker')
+        Layer.set_layer(w,Layer.Layer.OVERLAY)
+        Layer.set_keyboard_mode(w,Layer.KeyboardMode.EXCLUSIVE)
+        Layer.set_exclusive_zone(w,-1)
+        for edge in (Layer.Edge.TOP,Layer.Edge.BOTTOM,Layer.Edge.LEFT,Layer.Edge.RIGHT):
+            Layer.set_anchor(w,edge,True)
+        m=next((m for m in query('monitors') if m['focused']),None)
+        display=w.get_display()
+        monitor=display.get_monitor_at_point(m['x']+1,m['y']+1) if m else display.get_monitor(0)
+        Layer.set_monitor(w,monitor)
+        area=monitor.get_geometry()
+        self.css=Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(w.get_screen(),self.css,800)
+        self.palette=None
+        self.theme()
+        GLib.timeout_add_seconds(1,self.theme)
+        w.connect('destroy',lambda *_:Gtk.main_quit())
+        w.connect('key-press-event',self.key)
+        w.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        w.connect('button-press-event',self.outside)
+        body=self.body=box(True,22)
+        body.set_valign(Gtk.Align.CENTER);body.set_halign(Gtk.Align.CENTER)
+        w.add(body)
+        if power:
+            self.power_cards(power,area.width)
+            return
+        cols=min(3,len(self.work),max(1,(area.width-48)//280)) or 1
+        width=min(348,(area.width-54)//cols-16)
+        rows=box(True,4)
+        for i in range(0,len(self.work),cols):
+            row=box(False,16);row.set_halign(Gtk.Align.CENTER)
+            for ws,apps in self.work[i:i+cols]:
+                row.pack_start(self.card(ws,apps,width),False,False,0)
+            rows.pack_start(row,False,False,0)
+        scroll=Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
+        scroll.set_max_content_height(max(160,area.height-200))
+        scroll.set_propagate_natural_height(True)
+        scroll.set_propagate_natural_width(True)
+        scroll.add(rows)
+        body.pack_start(scroll,False,False,0)
+        self.entry=Gtk.Entry()
+        self.entry.set_halign(Gtk.Align.CENTER)
+        self.entry.set_width_chars(26)
+        self.entry.set_placeholder_text('Enter workspace number')
+        self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY,'system-search-symbolic')
+        self.entry.set_input_purpose(Gtk.InputPurpose.DIGITS)
+        self.entry.set_max_length(10)
+        self.entry.connect('activate',self.submit)
+        body.pack_start(self.entry,False,False,0)
+        self.confirm=box();self.confirm.set_name('confirm');self.confirm.set_halign(Gtk.Align.CENTER)
+        self.message=Gtk.Label()
+        self.cancel=Gtk.Button(label='Cancel')
+        self.create=Gtk.Button(label='Create')
+        self.create.get_style_context().add_class('create')
+        self.cancel.connect('clicked',lambda *_:self.reset())
+        self.create.connect('clicked',lambda *_:self.choose(self.pending,True) if self.pending else None)
+        for item in (self.message,self.cancel,self.create):self.confirm.add(item)
+        body.pack_start(self.confirm,False,False,0)
+        self.entry.connect('changed',lambda *_:self.reset())
+        w.show_all()
+        self.reset()
+        self.entry.grab_focus()
+
+    def power_cards(self,power,width):
+        reboot=power=='reboot'
+        label='Reboot' if reboot else 'Shut down'
+        heading=Gtk.Label(label=label+' this computer?')
+        heading.get_style_context().add_class('title')
+        self.body.add(heading)
+        row=box(width<510,16)
+        self.body.add(row)
+        for confirm,title,icon,detail in [
+            (False,'Cancel','go-previous-symbolic','Keep working'),
+            (True,label,'system-reboot-symbolic' if reboot else 'system-shutdown-symbolic',
+             'Close apps and restart' if reboot else 'Close apps and power off')]:
+            button=Gtk.Button()
+            button.set_size_request(min(260,width-48 if width<510 else (width-64)//2),156)
+            button.get_style_context().add_class('slot')
+            face=Gtk.Frame()
+            face.get_style_context().add_class('card')
+            button.add(face)
+            lift_card(button,face)
+            content=box(True,8)
+            content.set_valign(Gtk.Align.CENTER)
+            face.add(content)
+            image=Gtk.Image.new_from_icon_name(icon,Gtk.IconSize.DIALOG)
+            image.set_pixel_size(32)
+            content.add(image)
+            for text,style in [(title,'title'),(detail,'empty')]:
+                caption=line(text,style)
+                caption.set_xalign(.5)
+                content.add(caption)
+            button.connect('clicked',self.finish_power,confirm)
+            row.add(button)
+            if not confirm:self.cancel=button
+        self.win.show_all()
+        self.cancel.grab_focus()
+
+    def finish_power(self,button,confirm):
+        self.confirmed=confirm
+        self.win.destroy()
+
+    def theme(self):
+        palette=lib['theme_palette']()
+        if palette!=self.palette:
+            self.css.load_from_data(css_for(palette))
+            self.palette=palette
+        return True
+
+    def card(self,ws,apps,width):
+        button=Gtk.Button()
+        button.set_size_request(width,194)
+        button.get_style_context().add_class('slot')
+        face=Gtk.Frame()
+        face.get_style_context().add_class('card')
+        button.add(face)
+        lift_card(button,face)
+        button.connect('clicked',lambda *_:self.choose(target(ws)))
+        content=box(True,10);content.set_valign(Gtk.Align.START)
+        face.add(content)
+        header=box()
+        name='Workspace '+ws['name'] if ws['name'].isdigit() else ws['name']
+        title=line(name,'title');title.set_max_width_chars(15)
+        header.pack_start(title,True,True,0)
+        if ws['id']==self.active:
+            button.get_style_context().add_class('current')
+            tag=Gtk.Label(label='Current');tag.get_style_context().add_class('tag')
+            header.pack_end(tag,False,False,0)
+        content.add(header);content.add(Gtk.Separator())
+        if not apps:content.add(line('No apps open','empty'))
+        for key,(raw,count) in apps.items():
+            app=self.apps.get(key)
+            name=app.get_display_name() if app else raw.split('.')[-1].replace('-',' ').title()
+            icon=app.get_icon() if app else None
+            if not icon:icon=Gio.ThemedIcon.new_from_names([key,'application-x-executable'])
+            image=Gtk.Image.new_from_gicon(icon,Gtk.IconSize.DND);image.set_pixel_size(24)
+            row=box(False,12);row.pack_start(image,False,False,0)
+            label=line(name+('  ×'+str(count) if count>1 else ''))
+            label.set_max_width_chars(20)
+            row.pack_start(label,True,True,0)
+            content.add(row)
+        return button
+
+    def key(self,w,event):
+        if event.keyval==Gdk.KEY_Escape:
+            if self.pending:self.reset()
+            else:w.destroy()
+            return True
+        return False
+    def outside(self,w,event):
+        a=self.body.get_allocation()
+        if not (a.x<=event.x<a.x+a.width and a.y<=event.y<a.y+a.height):w.destroy()
+        return False
+    def reset(self):
+        self.pending=None
+        self.confirm.hide()
+        self.entry.grab_focus()
+    def notice(self,text,n=None):
+        self.pending=n
+        self.message.set_text(text)
+        self.confirm.show_all()
+        self.create.set_visible(n is not None)
+    def submit(self,entry):
+        n=number(entry.get_text())
+        if n is None:self.notice('Enter a positive workspace number.')
+        else:self.choose(n)
+    def choose(self,n,confirmed=False):
+        try:
+            if not confirmed and n not in {target(ws) for ws in query('workspaces') if normal(ws)}:
+                self.notice(f'Create workspace {n}?',n)
+                return
+            code='hl.dispatch(hl.dsp.focus({workspace='+json.dumps(n,ensure_ascii=False)+'}))'
+            subprocess.run(['hyprctl','eval',code],check=True,timeout=2)
+            self.win.destroy()
+        except ERRORS:
+            self.notice('Could not switch workspaces. Try again.')
+
+if __name__=='__main__':
+    if not Gtk.init_check()[0] or not Layer.is_supported():sys.exit(1)
+    power=None
+    if len(sys.argv)>1:
+        if len(sys.argv)!=3 or sys.argv[1]!='--confirm' or sys.argv[2] not in ('reboot','poweroff'):
+            sys.exit(2)
+        power=sys.argv[2]
+    picker=Picker(power)
+    Gtk.main()
+    if power and picker.confirmed:
+        print('confirmed',flush=True)

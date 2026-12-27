@@ -1,0 +1,1187 @@
+#!/usr/bin/python
+import json, os, re, subprocess, sys
+import math, cairo, socket
+import gi
+gi.require_foreign("cairo")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gtk, Gdk, Gio, GLib, GtkLayerShell as Layer
+
+PREFIX = "special:appbubble-"
+SIZE = 80
+
+def query(key):
+    return json.loads(subprocess.check_output(["hyprctl", "-j", key], timeout=2))
+
+def cursor():
+    # Use compositor coordinates, independent of the moving layer surface.
+    path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "hypr",
+                        os.environ["HYPRLAND_INSTANCE_SIGNATURE"], ".socket.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(.05)
+        sock.connect(path)
+        sock.sendall(b"j/cursorpos")
+        pos = json.loads(sock.recv(1024))
+        return pos["x"], pos["y"]
+
+def move(addr, dest, follow):
+    if not re.fullmatch(r"0x[0-9a-fA-F]+", addr):
+        raise ValueError("Invalid window")
+    target = json.dumps(dest, ensure_ascii=False)
+    code = ('hl.dispatch(hl.dsp.window.move({window="address:' + addr +
+            '",workspace=' + target + ',follow=' + str(follow).lower() + '}))')
+    subprocess.run(["hyprctl", "eval", code], check=True, timeout=3)
+
+def pin(addr,enabled):
+    if not re.fullmatch(r"0x[0-9a-fA-F]+",addr):
+        raise ValueError("Invalid window")
+    action = "set" if enabled else "unset"
+    code = 'hl.dispatch(hl.dsp.window.pin({window="address:%s",action="%s"}))' % (addr,action)
+    subprocess.run(["hyprctl","eval",code],check=True,timeout=3)
+
+def restore_client(client,follow):
+    addr = client["address"]
+    move(addr,origin(client),follow)
+    if client.get("pinned") and location(addr)!=PREFIX+addr:
+        pin(addr,True)
+
+def location(addr):
+    return next((c["workspace"]["name"] for c in query("clients") if c["address"] == addr), None)
+
+def icon_for(c):
+    names = [c.get(k,"").lower() for k in ("class","initialClass")]
+    theme = Gtk.IconTheme.get_default()
+    candidates = [Gio.ThemedIcon.new(n) for n in names if n]
+    for app in Gio.AppInfo.get_all():
+        ids = [(app.get_id() or "").removesuffix(".desktop"), os.path.basename(app.get_executable() or "")]
+        if isinstance(app, Gio.DesktopAppInfo):
+            ids.append(app.get_startup_wm_class())
+        if app.get_icon() and any(i and i.lower() in names for i in ids):
+            candidates.append(app.get_icon())
+    candidates.append(Gio.ThemedIcon.new("application-x-executable"))
+    for icon in candidates:
+        info = theme.lookup_by_gicon(icon, 80, Gtk.IconLookupFlags.FORCE_SIZE)
+        if info:
+            try:
+                return info.load_icon()
+            except GLib.Error:
+                continue
+
+def dock(width, height, occupied, x, y):
+    right = max(0,width-SIZE)
+    low = max(0,height-SIZE-18)
+    top = min(36,low)
+    y = max(top,min(round(y),low))
+    for edge in sorted([0,right],key=lambda a:abs(a-x)):
+        for row in sorted(range(top,low+1),key=lambda b:abs(b-y)):
+            if all(abs(edge-a)>=66 or abs(row-b)>=66 for a,b in occupied):
+                return edge,row
+    return right,y
+
+def spring(t):
+    return 1-(1-t)**3*math.cos(7*t)
+
+def theme_palette():
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    try:
+        with open(os.path.join(config,"waybar","theme.css")) as theme:
+            colors = dict(re.findall(r"@define-color\s+([\w-]+)\s+([^;]+);",theme.read()))
+    except OSError:
+        colors = {}
+
+    def rgb(key,default):
+        value = colors.get(key,default).strip()
+        for _ in range(6):
+            if not value.startswith("@"):
+                break
+            value = colors.get(value[1:],default).strip()
+        color = Gdk.RGBA()
+        if not color.parse(value):
+            color.parse({"@wb-act-bg":"#d9d9d9","@wb-act-fg":"#000000"}.get(default,default))
+        return color.red,color.green,color.blue
+
+    def luminance(color):
+        return sum(w*(v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4)
+                   for w,v in zip((.2126,.7152,.0722),color))
+
+    bg,fg = rgb("wb-act-bg","#d9d9d9"),rgb("wb-act-fg","#000000")
+    a,b = luminance(bg),luminance(fg)
+    if (max(a,b)+.05)/(min(a,b)+.05)<4.5:
+        fg = (0,0,0) if a>.179 else (1,1,1)
+    return (bg,fg,rgb("main-bg","#101010"),rgb("main-fg","#eeeeee"),
+            rgb("wb-hvr-bg","@wb-act-bg"),rgb("wb-hvr-fg","@wb-act-fg"))
+
+THEME=theme_palette()
+BADGE_COLORS=THEME[:2]
+
+def theme_css():
+    accent,ink,base,text,hover,hover_text=(
+        ",".join(str(round(v*255)) for v in color) for color in THEME)
+    return f"""
+        window, viewport, scrolledwindow {{background:transparent;}}
+        #folder, menu {{background:rgba({base},.97); border:1px solid rgba({text},.24);}}
+        #folder {{border-radius:32px;}}
+        button {{background:rgba({text},.10); color:rgb({text}); border:0; padding:0;
+                 border-radius:19px; box-shadow:none; min-width:62px; min-height:62px;}}
+        button:hover {{background:rgba({hover},.36);}}
+        button:active {{background:rgba({accent},.65);}}
+        menu {{border-radius:16px; padding:6px;}}
+        menuitem {{border-radius:10px; padding:9px 14px;}}
+        menuitem,menuitem label,menuitem arrow {{color:rgb({text});}}
+        menuitem:hover {{background:rgb({hover});}}
+        menuitem:hover,menuitem:hover label,menuitem:hover arrow {{color:rgb({hover_text});}}
+        menuitem:active {{background:rgb({accent}); color:rgb({ink});}}
+    """.encode()
+
+def workspace_badge(ctx, value, x, y, r):
+    text = str(value)
+    ctx.save()
+    ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    ctx.set_font_size(r*1.34)
+    if ctx.text_extents(text).width > r*1.65:
+        ctx.set_font_size(r*1.34*r*1.65/ctx.text_extents(text).width)
+    ext = ctx.text_extents(text)
+    ctx.new_path()
+    ctx.arc(x,y,r,0,math.tau)
+    bg,fg = BADGE_COLORS
+    ctx.set_source_rgb(*bg)
+    ctx.fill_preserve()
+    ctx.set_line_width(.85)
+    ctx.set_source_rgba(*fg,.55)
+    ctx.stroke()
+    ctx.set_source_rgb(*fg)
+    ctx.move_to(x-ext.width/2-ext.x_bearing,y-ext.height/2-ext.y_bearing)
+    ctx.show_text(text)
+    ctx.restore()
+
+def grid_badge(button,ctx,value):
+    workspace_badge(ctx,value,button.get_allocated_width()-12,12,10)
+    return False
+
+def paint(ctx, icon, scale, opacity, badges=()):
+    ctx.set_operator(cairo.OPERATOR_SOURCE)
+    ctx.set_source_rgba(0,0,0,0)
+    ctx.paint()
+    if opacity<=0:
+        return
+    ctx.set_operator(cairo.OPERATOR_OVER)
+    ctx.translate(SIZE/2,SIZE/2)
+    ctx.scale(scale,scale)
+    ctx.push_group()
+    if isinstance(icon,tuple):
+        layout = [(-9,-8,20),(12,7,17)] if len(icon)==2 else [(-9,-11,19),(13,-1,16),(-7,17,12)]
+        for pix,(x,y,r) in zip(icon,layout):
+            ctx.save()
+            ctx.translate(x,y)
+            shadow = cairo.RadialGradient(0,1,r-2,0,1,r+3)
+            shadow.add_color_stop_rgba(0,0,0,0,.4)
+            shadow.add_color_stop_rgba(1,0,0,0,0)
+            ctx.set_source(shadow)
+            ctx.paint()
+            ctx.arc(0,0,r,0,math.tau)
+            ctx.set_source_rgb(*THEME[2])
+            ctx.fill_preserve()
+            ctx.clip()
+            if pix:
+                factor = (2*r-4)/max(pix.get_width(),pix.get_height())
+                ctx.scale(factor,factor)
+                Gdk.cairo_set_source_pixbuf(ctx,pix,-pix.get_width()/2,-pix.get_height()/2)
+                ctx.get_source().set_filter(cairo.FILTER_BEST)
+                ctx.paint()
+            else:
+                ctx.set_source_rgb(*THEME[0])
+                ctx.arc(0,0,r*.6,0,math.tau)
+                ctx.fill()
+            ctx.restore()
+        positions = [(5,-22),(24,-5)] if len(icon)==2 else [(3,-24),(24,-12),(2,10)]
+        for value,(x,y) in zip(badges,positions):
+            workspace_badge(ctx,value,x,y,7.5)
+        ctx.pop_group_to_source()
+        ctx.paint_with_alpha(opacity)
+        return
+    shadow = cairo.RadialGradient(0,2,24,0,2,35)
+    shadow.add_color_stop_rgba(0,0.03,0.06,0.12,0.32)
+    shadow.add_color_stop_rgba(1,0.03,0.06,0.12,0)
+    ctx.set_source(shadow)
+    ctx.paint()
+    ctx.arc(0,0,28,0,math.tau)
+    face = cairo.LinearGradient(0,-28,0,28)
+    face.add_color_stop_rgb(0,*(.88*a+.12*b for a,b in zip(THEME[2],THEME[3])))
+    face.add_color_stop_rgb(1,*THEME[2])
+    ctx.set_source(face)
+    ctx.fill_preserve()
+    ctx.set_source_rgba(*THEME[0],.65)
+    ctx.set_line_width(1)
+    ctx.stroke()
+    ctx.save()
+    if icon:
+        factor = 39/max(icon.get_width(),icon.get_height())
+        ctx.scale(factor,factor)
+        Gdk.cairo_set_source_pixbuf(ctx,icon,-icon.get_width()/2,-icon.get_height()/2)
+        ctx.paint()
+    else:
+        ctx.arc(0,0,12,0,math.tau)
+        ctx.set_source_rgb(*THEME[0])
+        ctx.fill()
+    ctx.restore()
+    if badges:
+        workspace_badge(ctx,badges[0],19,-19,10)
+    ctx.pop_group_to_source()
+    ctx.paint_with_alpha(opacity)
+
+
+
+def desktop_number(c):
+    ws = c["workspace"]
+    return ws["id"] if ws["id"]>0 else ws["name"][:2]
+
+def label(c):
+    ws = c["workspace"]
+    desktop = ws["id"] if ws["id"]>0 else ws["name"]
+    return f"Desktop {desktop} · {c.get('title') or c['class']}"
+
+def origin(c):
+    ws = c["workspace"]
+    return ws["id"] if ws["id"]>0 else "name:"+ws["name"]
+
+def radial_tile(c,angle,active,accent,bg,fg,hi,gap=5):
+    """Shared Orbital button for the desktop and bubble wheels."""
+    def tint(a):return tuple(x*(1-a)+y*a for x,y in zip(bg,fg))
+    radius=min(40,112*math.sin(angle/2)-gap)
+    c.new_path();c.arc(112,0,radius+4,0,math.tau)
+    c.set_source_rgba(*accent,.32 if not active else .9);c.set_line_width(1);c.stroke()
+    grad=cairo.RadialGradient(112,0,0,112,0,radius)
+    grad.add_color_stop_rgb(0,*(hi if active else tint(.09)))
+    grad.add_color_stop_rgb(1,*(accent if active else bg))
+    c.new_path();c.arc(112,0,radius,0,math.tau)
+    c.set_source(grad);c.fill_preserve()
+    c.set_source_rgb(*(fg if active else accent));c.set_line_width(1.4);c.stroke()
+    for mark in (0,math.pi):
+        c.arc(112,0,radius+4,mark-.32,mark+.32)
+        c.set_source_rgb(*hi);c.set_line_width(2);c.stroke()
+    c.set_source_rgba(*accent,.65);c.set_line_width(1)
+    c.move_to(62,0);c.line_to(108-radius,0);c.stroke()
+    return radius
+
+class Radial:
+    """Edge menu. All geometry is measured inward from the selected edge."""
+    def __init__(self,owner,addr,right,cy):
+        self.owner,self.addr,self.right=owner,addr,right
+        self.keys=tuple(owner.items)
+
+        self.cy=cy
+        self.page=0
+        self.hover=-1
+        self.zoom=0
+        self.mode='main'
+        self.entries=self.actions()
+        self.started=GLib.get_monotonic_time()
+        self.changed=self.started
+        w=self.win=Gtk.Window()
+        w.set_visual(w.get_screen().get_rgba_visual())
+        w.set_app_paintable(True)
+        w.set_accept_focus(False)
+        Layer.init_for_window(w)
+        Layer.set_namespace(w,"appbubble-wheel")
+        Layer.set_monitor(w,owner.monitor)
+        Layer.set_layer(w,Layer.Layer.OVERLAY)
+        Layer.set_keyboard_mode(w,Layer.KeyboardMode.NONE)
+        Layer.set_exclusive_zone(w,-1)
+        for edge in (Layer.Edge.LEFT,Layer.Edge.RIGHT,Layer.Edge.TOP,Layer.Edge.BOTTOM):
+            Layer.set_anchor(w,edge,True)
+        w.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
+        w.connect("draw",self.draw)
+        w.connect("motion-notify-event",self.motion)
+        w.connect("button-press-event",self.click)
+        w.show_all()
+        self.tick=None
+        self.animate()
+
+    def actions(self):
+        b,a=self.owner,self.addr
+        if self.mode=="confirm":
+            return [("Cancel","back",self.close),
+                    (f"Close {len(self.keys)} windows","close",lambda:b.act(self.keys,"close"))]
+        if self.mode=="move":
+            ids=b.workspace_choices()
+            start=self.page*6
+            rows=[(f"Workspace {i}",str(i),lambda n=i:b.act([a],"move",n)) for i in ids[start:start+6]]
+            if len(ids)>6:
+                rows.append(("More workspaces","more",None))
+            return rows
+        if a is None:
+            return [("Expand","grid",b.expand_once),("Restore all","restore",b.restore_originals),
+                    ("Bring all here","here",lambda:b.act(self.keys,"here")),
+                    ("Separate bubbles","split",b.toggle_split),("Close all…","close",None)]
+        rows=[("Restore","restore",lambda:b.restore(a)),("Open here","here",lambda:b.act([a],"here")),
+              ("Move to workspace","move",None),("Always on top","pin",lambda:b.act([a],"pin")),
+              ("Close window","close",lambda:b.act([a],"close"))]
+        if b.split:
+            rows.append(("Group bubbles","grid",b.toggle_split))
+        return rows
+
+    def geometry(self,w,h):
+        k=min(1,h/460,w/290)
+        return (w-6 if self.right else 6,max(240*k,min(h-196*k,self.cy)),k)
+
+    def hit(self,w,h,x,y):
+        ox,oy,k=self.geometry(w,h)
+        dx=(ox-x if self.right else x-ox)/k
+        dy=(y-oy)/k
+        r=math.hypot(dx,dy)
+        if r<52: return -2
+        if dx<0 or not 54<=r<=183: return -1
+        angle=math.atan2(dy,dx)+math.pi/2
+        return min(len(self.entries)-1,int(angle*len(self.entries)/math.pi))
+
+    def animate(self):
+        if self.tick is None:
+            self.tick=self.win.add_tick_callback(self.frame)
+
+    def frame(self,w,clock):
+        now=GLib.get_monotonic_time()
+        w.queue_draw()
+        if now-self.started<200000 or now-self.changed<130000:
+            return True
+        self.tick=None
+        return False
+
+    def motion(self,w,e):
+        i=self.hit(w.get_allocated_width(),w.get_allocated_height(),e.x,e.y)
+        if i!=self.hover:
+            self.hover=i
+            self.changed=GLib.get_monotonic_time()
+            self.animate()
+
+    def close(self):
+        if self.owner.wheel is self:
+            self.owner.wheel=None
+            self.win.destroy()
+
+    def click(self,w,e):
+        if e.type!=Gdk.EventType.BUTTON_PRESS: return True
+        index=self.hit(w.get_allocated_width(),w.get_allocated_height(),e.x,e.y)
+        if e.button!=1 or index==-1 or (index==-2 and self.mode=="main"):
+            self.close()
+            if index==-1:
+                self.owner.outside_click()
+            return True
+        if index==-2:
+            self.mode="main"
+            self.page=0
+        else:
+            _,icon,fn=self.entries[index]
+            if fn:
+                self.close()
+                fn()
+                return True
+            if icon=="more":
+                self.page=(self.page+1)%math.ceil(len(self.owner.workspace_choices())/6)
+            else:
+                self.mode="move" if icon=="move" else "confirm"
+        self.entries=self.actions()
+        self.hover=-1
+        self.started=GLib.get_monotonic_time()
+        self.animate()
+        return True
+
+    @staticmethod
+    def text(c,string,x,y,size):
+        c.select_font_face("Inter",cairo.FONT_SLANT_NORMAL,cairo.FONT_WEIGHT_BOLD)
+        c.set_font_size(size)
+        ext=c.text_extents(string)
+        c.move_to(x-ext.x_bearing-ext.width/2,y-ext.y_bearing-ext.height/2)
+        c.show_text(string)
+
+    @staticmethod
+    def symbol(c,key):
+        c.set_line_width(2.4)
+        c.set_line_cap(cairo.LINE_CAP_ROUND)
+        c.set_line_join(cairo.LINE_JOIN_ROUND)
+        def line(*pts):
+            c.move_to(*pts[0])
+            for p in pts[1:]: c.line_to(*p)
+            c.stroke()
+        if key=="grid":
+            for x in (-10,2):
+                for y in (-10,2):
+                    c.rectangle(x,y,8,8)
+            c.fill()
+        elif key=="close":
+            line((-7,-7),(7,7));line((-7,7),(7,-7))
+        elif key=="here":
+            line((-11,0),(0,-10),(11,0));line((-8,-2),(-8,9),(-2,9),(-2,3),(2,3),(2,9),(8,9),(8,-2))
+        elif key=="pin":
+            line((-6,-9),(6,-9),(5,-8),(5,0),(9,4),(-9,4),(-5,0),(-5,-8),(-6,-9))
+            line((0,4),(0,11))
+        elif key=="restore":
+            c.rectangle(-9,-5,15,14);c.stroke()
+            line((-5,-9),(10,-9),(10,5))
+        elif key=="move":
+            line((-10,-4),(10,-4),(5,-9));line((10,4),(-10,4),(-5,9))
+        elif key=="split":
+            for x,y in ((0,-7),(-7,6),(7,6)):
+                c.arc(x,y,4.5,0,math.tau);c.stroke()
+        elif key=="back":
+            line((9,0),(-9,0),(-2,-7));line((-9,0),(-2,7))
+        elif key=="more":
+            for x in (-8,0,8):
+                c.arc(x,0,2,0,math.tau);c.fill()
+        else:
+            Radial.text(c,key,0,0,18)
+
+    def draw(self,w,c):
+        c.set_operator(cairo.OPERATOR_CLEAR);c.paint()
+        c.set_operator(cairo.OPERATOR_OVER)
+        now=GLib.get_monotonic_time()
+        self.paint(c,w.get_allocated_width(),w.get_allocated_height(),
+                   min(1,(now-self.started)/185000),min(1,(now-self.changed)/115000))
+        return True
+
+    def paint(self,c,w,h,t,hover_t):
+        ox,oy,k=self.geometry(w,h)
+        direction=-1 if self.right else 1
+        accent,ink,bg,fg,hi=THEME[:5]
+        if max(accent)-min(accent)<.08:
+            accent=tuple(.41*x+.59*y for x,y in zip(accent,(.12,.81,1)))
+        def tint(a): return tuple(x*(1-a)+y*a for x,y in zip(bg,fg))
+        c.save()
+        c.set_source_rgba(*bg,.42*t);c.paint()
+        c.translate(ox,oy);c.scale(k,k)
+        c.rectangle(-240,-235,480,430);c.clip()
+        c.push_group()
+        c.scale(direction,1)
+        c.set_line_cap(cairo.LINE_CAP_ROUND)
+        c.set_line_join(cairo.LINE_JOIN_ROUND)
+        c.new_path()
+        progress=1-(1-t)**3
+        halo=cairo.RadialGradient(0,0,38,0,0,193)
+        halo.add_color_stop_rgba(0,*bg,.98)
+        halo.add_color_stop_rgba(.78,*bg,.86)
+        halo.add_color_stop_rgba(1,*bg,0)
+        c.set_source(halo);c.paint()
+        for r,opacity in ((61,.55),(168,.52),(172,.26),(184,.55)):
+            c.new_path();c.arc(0,0,r,-math.pi/2,math.pi*(progress-.5))
+            c.set_line_width(1);c.set_source_rgba(*hi,opacity);c.stroke()
+        for n in range(71):
+            angle=math.pi*(n/70-.5)
+            r=175 if n%5==0 else 178
+            c.move_to(r*math.cos(angle),r*math.sin(angle))
+            c.line_to(181*math.cos(angle),181*math.sin(angle))
+        c.set_source_rgba(*hi,.76);c.stroke()
+        count=len(self.entries)
+        for i,(_,icon,_) in enumerate(self.entries):
+            u=min(1,max(0,(t-.045*i)/.72))
+            if not u: continue
+            f=1-(1-u)**3
+            angle=math.pi/count
+            mid=(i+.5)*angle-math.pi/2
+            active=self.hover==i
+            lift=1-(1-hover_t)**3 if active else 0
+            c.save()
+            c.scale(.38+.62*f,.38+.62*f)
+            c.rotate(mid)
+            c.translate(10*lift,0)
+            radius=radial_tile(c,angle,active,accent,bg,fg,hi)
+            c.translate(112,0);c.rotate(-mid);c.scale(direction,1)
+            size=min(1,radius/22);c.scale(size,size)
+            c.set_source_rgb(*(ink if active else fg))
+            self.symbol(c,icon)
+            c.restore()
+        c.set_source_rgb(*bg)
+        c.arc(0,0,52,-math.pi/2,math.pi/2);c.close_path();c.fill()
+        c.set_source_rgb(*accent);c.set_line_width(1)
+        c.arc(0,0,48,-math.pi/2,math.pi/2);c.stroke()
+        for n in range(18):
+            a=n*math.pi/18-math.pi/2
+            c.arc(0,0,42,a,a+.06);c.stroke()
+        c.scale(direction,1)
+        c.set_source_rgb(*fg)
+        self.text(c,str(len(self.keys)) if self.mode=="main" else "‹",direction*23,0,20)
+        title=self.entries[self.hover][0] if self.hover>=0 else {"main":"Apps" if self.addr is None else "Window","move":"Move to workspace","confirm":"Close all?"}[self.mode]
+        x=direction*115
+        c.new_path()
+        for dx,dy in [(-98,-7),(-88,-17),(98,-17),(98,7),(88,17),(-98,17)]:
+            c.line_to(x+dx,-213+dy)
+        c.close_path();c.set_source_rgb(*bg);c.fill_preserve()
+        c.set_line_width(1);c.set_source_rgb(*accent);c.stroke()
+        c.set_source_rgb(*fg);self.text(c,title,x,-213,13)
+        c.pop_group_to_source();c.paint_with_alpha(progress)
+        c.restore()
+
+class Bubble:
+    def __init__(self,c):
+        self.items = {}
+        self.panel = None
+        self.backdrop = None
+        self.wheel=None
+        self.split=False
+        self.satellites=[]
+        self.initial = c
+        self.right = False
+        self.drag = None
+        w = self.win = Gtk.Window()
+        w.set_visual(w.get_screen().get_rgba_visual())
+        Layer.init_for_window(w)
+        Layer.set_namespace(w,"appbubble")
+        Layer.set_layer(w, Layer.Layer.OVERLAY)
+        Layer.set_keyboard_mode(w, Layer.KeyboardMode.NONE)
+        Layer.set_exclusive_zone(w,-1)
+        for edge in (Layer.Edge.TOP, Layer.Edge.LEFT):
+            Layer.set_anchor(w,edge,True)
+        display = w.get_display()
+        m = next((m for m in query("monitors") if m["id"]==c["monitor"]),None)
+        monitor = display.get_monitor_at_point(m["x"]+1,m["y"]+1) if m else display.get_monitor(0)
+        Layer.set_monitor(w,monitor)
+        self.rect = monitor.get_geometry()
+        self.monitor = monitor
+        self.badges = ()
+        self.icon = None
+        self.scale, self.opacity = .4, 0
+        self.tick = None
+        self.busy = True
+        self.home = (c["at"][0]+c["size"][0]/2-self.rect.x-SIZE/2,
+                     c["at"][1]+c["size"][1]/2-self.rect.y-SIZE/2)
+        self.dock_file = os.path.join(os.environ["XDG_RUNTIME_DIR"],"hypr",
+                                      os.environ["HYPRLAND_INSTANCE_SIGNATURE"],"bubble-position")
+        self.target = self.saved_position()
+        self.place(*self.home)
+        w.set_app_paintable(True)
+        box = self.canvas = Gtk.DrawingArea()
+        box.set_size_request(SIZE,SIZE)
+        box.connect("draw", self.draw)
+        w.add(box)
+        box.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
+        box.connect("button-press-event",self.press)
+        box.connect("motion-notify-event",self.motion)
+        box.connect("button-release-event",self.release)
+        w.connect("destroy",lambda *_: Gtk.main_quit())
+        w.show_all()
+        # Leave the transparent corners and shadow click-through.
+        region = cairo.Region()
+        for dy in range(-29,30):
+            r = int(math.sqrt(29**2-dy**2))
+            region.union(cairo.RectangleInt(40-r,40+dy,2*r+1,1))
+        w.get_window().input_shape_combine_region(region,0,0)
+
+    def saved_position(self):
+        right, height = True, .22
+        try:
+            with open(self.dock_file) as f:
+                side, fraction = json.load(f)
+            if isinstance(side,bool) and 0 <= fraction <= 1:
+                right, height = side, fraction
+        except (OSError,ValueError,TypeError):
+            pass
+        return self.destination(self.rect.width if right else 0,self.rect.height*height)
+
+    def save_position(self):
+        try:
+            with open(self.dock_file,"w") as f:
+                json.dump([self.target[0]>0,self.target[1]/self.rect.height],f)
+        except OSError:
+            pass
+
+    def destination(self,x,y):
+        return dock(self.rect.width,self.rect.height,[],x,y)
+
+    def outside_click(self,*_):
+        if getattr(self,"split",False):
+            self.split=False
+            self.refresh()
+        else:
+            self.collapse()
+        return True
+
+    def sync_backdrop(self):
+        # TOP sits below the grid and bubbles (OVERLAY), above regular windows.
+        visible = self.panel is not None or getattr(self,"split",False)
+        if getattr(self,"backdrop",None) is not None:
+            if not visible:
+                self.backdrop.destroy()
+                self.backdrop=None
+            return
+        if not visible:
+            return
+        w=self.backdrop=Gtk.Window()
+        w.set_visual(w.get_screen().get_rgba_visual())
+        w.set_app_paintable(True)
+        w.set_accept_focus(False)
+        w.set_focus_on_map(False)
+        Layer.init_for_window(w)
+        Layer.set_namespace(w,"appbubble-dismiss")
+        Layer.set_layer(w,Layer.Layer.TOP)
+        Layer.set_keyboard_mode(w,Layer.KeyboardMode.NONE)
+        Layer.set_exclusive_zone(w,-1)
+        Layer.set_monitor(w,self.monitor)
+        for edge in (Layer.Edge.LEFT,Layer.Edge.RIGHT,Layer.Edge.TOP,Layer.Edge.BOTTOM):
+            Layer.set_anchor(w,edge,True)
+        def clear(widget,ctx):
+            ctx.set_operator(cairo.OPERATOR_CLEAR)
+            ctx.paint()
+            return True
+        w.connect("draw",clear)
+        w.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        w.connect("button-press-event",self.outside_click)
+        w.show_all()
+
+    def collapse(self):
+        if getattr(self,"wheel",None): self.wheel.close()
+        if self.panel:
+            self.panel.destroy()
+            self.panel = None
+        self.sync_backdrop()
+
+    def act(self,keys,action,dest=None):
+        self.collapse()
+        if action in ("here","pin"):
+            dest = origin({"workspace":query("activeworkspace")})
+        for addr in keys:
+            if addr not in self.items or not re.fullmatch(r"0x[0-9a-fA-F]+",addr):
+                continue
+            try:
+                if location(addr)!=PREFIX+addr:
+                    continue
+                selector = 'window="address:'+addr+'"'
+                if action=="close":
+                    code = 'hl.dispatch(hl.dsp.window.close({'+selector+'}))'
+                    subprocess.run(["hyprctl","eval",code],check=True,timeout=3)
+                    continue
+                move(addr,dest,False)
+                if location(addr)==PREFIX+addr:
+                    continue
+                if action=="pin":
+                    code = 'hl.dispatch(hl.dsp.window.float({'+selector+',action="set"}))'
+                    subprocess.run(["hyprctl","eval",code],check=True,timeout=3)
+                if action=="pin" or self.items[addr][0].get("pinned"):
+                    pin(addr,True)
+            except (ValueError,OSError,subprocess.SubprocessError):
+                continue
+        self.check()
+
+    def workspace_choices(self):
+        numbers=set(range(1,11))
+        numbers.update(c["workspace"]["id"] for c,_ in self.items.values()
+                       if c["workspace"]["id"]>0)
+        numbers.update(getattr(self,"workspace_ids",()))
+        return sorted(numbers)
+
+    def context(self,widget,event,addr=None):
+        if event.button!=3:
+            return False
+        if addr is None and len(self.items)==1:
+            addr=next(iter(self.items))
+        if getattr(self,"wheel",None):
+            self.wheel.close()
+        try:
+            x,y=cursor()
+            right=x-self.rect.x>self.rect.width/2
+            cy=y-self.rect.y
+        except (OSError,ValueError,KeyError):
+            right,cy=self.right,self.y+SIZE/2
+        self.wheel=Radial(self,addr,right,cy)
+        return True
+
+    def dropdown(self,widget,event,addr):
+        if event.button!=3 or addr not in self.items:
+            return False
+        css=self.grid_css
+        def styled(w):
+            w.get_style_context().add_provider(css,800)
+            return w
+        def row(parent,title,fn=None):
+            item=styled(Gtk.MenuItem.new_with_label(title))
+            styled(item.get_child())
+            parent.append(item)
+            if fn:
+                item.connect("activate",lambda _:fn())
+            return item
+        root=styled(Gtk.Menu())
+        root.attach_to_widget(widget,None)
+        widget.set_tooltip_text(None)
+        def dismissed(menu):
+            if self.panel and addr in self.items:
+                widget.set_tooltip_text(label(self.items[addr][0]))
+            GLib.idle_add(menu.destroy)
+        root.connect("selection-done",dismissed)
+        row(root,"Restore",lambda:self.restore(addr))
+        row(root,"Open here",lambda:self.act([addr],"here"))
+        targets=styled(Gtk.Menu())
+        row(root,"Move to workspace").set_submenu(targets)
+        for n in self.workspace_choices():
+            row(targets,f"Workspace {n}",lambda n=n:self.act([addr],"move",n))
+        row(root,"Always on top",lambda:self.act([addr],"pin"))
+        row(root,"Close window",lambda:self.act([addr],"close"))
+        if self.split:
+            row(root,"Group bubbles",self.toggle_split)
+        root.show_all()
+        root.popup_at_pointer(event)
+        return True
+
+    def expand_once(self):
+        if self.panel is None and len(self.items)>1:
+            self.expand()
+
+    def toggle_split(self):
+        self.split=not self.split
+        self.refresh()
+
+    def arrange(self):
+        for window in getattr(self,"satellites",[]):
+            window.destroy()
+        self.satellites=[]
+        if not getattr(self,"split",False) or len(self.items)<2:
+            self.split=False
+            return
+        occupied=[self.target]
+        for addr,(client,pix) in list(self.items.items())[1:]:
+            point=dock(self.rect.width,self.rect.height,occupied,*self.target)
+            if point in occupied:
+                # Continue inward on crowded displays.
+                point=next(((x,y) for x in range(0,self.rect.width-SIZE+1,72)
+                            for y in range(36,self.rect.height-SIZE+1,72)
+                            if all(abs(x-a)>=66 or abs(y-b)>=66 for a,b in occupied)),None)
+                if point is None:
+                    break
+            occupied.append(point)
+            win=Gtk.Window()
+            self.satellites.append(win)
+            win.set_visual(win.get_screen().get_rgba_visual())
+            win.set_app_paintable(True)
+            Layer.init_for_window(win)
+            Layer.set_namespace(win,"appbubble")
+            Layer.set_keyboard_mode(win,Layer.KeyboardMode.NONE)
+            Layer.set_layer(win,Layer.Layer.OVERLAY)
+            Layer.set_exclusive_zone(win,-1)
+            Layer.set_monitor(win,self.monitor)
+            for edge,offset in zip((Layer.Edge.LEFT,Layer.Edge.TOP),point):
+                Layer.set_anchor(win,edge,True)
+                Layer.set_margin(win,edge,offset)
+            canvas=Gtk.DrawingArea()
+            canvas.set_size_request(SIZE,SIZE)
+            canvas.set_tooltip_text(label(client))
+            canvas.connect("draw",lambda w,ctx,p=pix,n=desktop_number(client):paint(ctx,p,1,1,(n,)) or True)
+            canvas.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+            canvas.connect("button-press-event",self.context,addr)
+            canvas.connect("button-release-event",lambda w,e,key=addr:self.restore(key) if e.button==1 else False)
+            win.add(canvas)
+            win.show_all()
+            win.get_window().input_shape_combine_region(cairo.Region(cairo.RectangleInt(10,10,60,60)),0,0)
+
+    def refresh(self):
+        self.collapse()
+        if not self.items:
+            self.split=False
+            self.sync_backdrop()
+            Gtk.main_quit()
+            return
+        c,icon = next(iter(self.items.values()))
+        self.arrange()
+        self.sync_backdrop()
+        preview = [(c,icon)] if self.split else list(self.items.values())[-3:][::-1]
+        self.icon = tuple(pic for _,pic in preview) if len(preview)>1 else icon
+        self.badges = tuple(desktop_number(item) for item,_ in preview)
+        self.home = (c["at"][0]+c["size"][0]/2-self.rect.x-SIZE/2,
+                     c["at"][1]+c["size"][1]/2-self.rect.y-SIZE/2)
+        self.canvas.set_tooltip_text(label(c) if self.split or len(self.items)==1 else None)
+        self.canvas.queue_draw()
+
+    def expand(self):
+        if getattr(self,"split",False):
+            self.toggle_split()
+        w = self.panel = Gtk.Window()
+        self.sync_backdrop()
+        w.set_visual(w.get_screen().get_rgba_visual())
+        Layer.init_for_window(w)
+        Layer.set_namespace(w,"appbubble-grid")
+        Layer.set_layer(w,Layer.Layer.OVERLAY)
+        Layer.set_keyboard_mode(w,Layer.KeyboardMode.NONE)
+        Layer.set_exclusive_zone(w,-1)
+        Layer.set_monitor(w,self.monitor)
+        edge = Layer.Edge.RIGHT if self.right else Layer.Edge.LEFT
+        Layer.set_anchor(w,edge,True)
+        Layer.set_anchor(w,Layer.Edge.TOP,True)
+        Layer.set_margin(w,edge,SIZE)
+        cols = min(3,len(self.items))
+        rows = min(3,(len(self.items)+cols-1)//cols)
+        height = rows*74+22
+        top = max(0,min(self.rect.height-height,self.y+40-height//2))
+        Layer.set_margin(w,Layer.Edge.TOP,top)
+        css = self.grid_css = Gtk.CssProvider()
+        css.load_from_data(theme_css())
+        def style(widget):
+            widget.get_style_context().add_provider(css,800)
+        style(w)
+        folder = Gtk.Box()
+        folder.set_name("folder")
+        style(folder)
+        w.add(folder)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
+        scroll.set_overlay_scrolling(True)
+        scroll.set_size_request(cols*74-12,rows*74-12)
+        scroll.set_margin_top(16)
+        scroll.set_margin_bottom(16)
+        scroll.set_margin_start(16)
+        scroll.set_margin_end(16)
+        folder.add(scroll)
+        grid = Gtk.Grid(column_spacing=12,row_spacing=12)
+        scroll.add(grid)
+        style(scroll)
+        style(grid.get_parent())
+        for i,(addr,(c,icon)) in enumerate(self.items.items()):
+            button = Gtk.Button()
+            style(button)
+            button.set_tooltip_text(label(c))
+            button.connect_after("draw",grid_badge,desktop_number(c))
+            if icon:
+                button.add(Gtk.Image.new_from_pixbuf(icon.scale_simple(46,46,2)))
+            else:
+                button.add(Gtk.Label(label=(c["class"] or "?")[:2]))
+            button.connect("button-press-event",self.dropdown,addr)
+            button.connect("clicked",lambda _,key=addr:self.restore(key))
+            grid.attach(button,i%cols,i//cols,1,1)
+        w.set_opacity(0)
+        w.show_all()
+        start = GLib.get_monotonic_time()
+        def fade(widget,clock):
+            t = min(1,(GLib.get_monotonic_time()-start)/155000)
+            widget.set_opacity(1-(1-t)**3)
+            return t<1
+        w.add_tick_callback(fade)
+
+    def draw(self,widget,ctx):
+        paint(ctx,self.icon,self.scale,self.opacity,self.badges)
+        return True
+
+    def animate(self,ms,scale,opacity,dest=None,done=None):
+        if self.tick is not None:
+            self.canvas.remove_tick_callback(self.tick)
+        x,y,s,o = self.x,self.y,self.scale,self.opacity
+        start = GLib.get_monotonic_time()
+        def frame(widget,clock):
+            t = min(1,(GLib.get_monotonic_time()-start)/(ms*1000))
+            u = 1-(1-t)**3
+            if dest:
+                self.place(x+(dest[0]-x)*u,y+(dest[1]-y)*u-22*math.sin(math.pi*u))
+            self.scale = s+(scale-s)*spring(t)
+            self.opacity = o+(opacity-o)*(u if opacity else t*t)
+            widget.queue_draw()
+            if t<1:
+                return True
+            self.tick = None
+            if done:
+                done()
+            return False
+        self.tick = self.canvas.add_tick_callback(frame)
+
+    def ready(self):
+        self.busy = False
+
+    def restore(self,addr):
+        self.collapse()
+        try:
+            if addr in self.items and location(addr)==PREFIX+addr:
+                restore_client(self.items[addr][0],True)
+            self.check()
+        except (OSError,ValueError,subprocess.SubprocessError):
+            pass
+        if self.items:
+            self.animate(260,1,1,self.target,self.ready)
+
+    def place(self,x,y):
+        self.x = max(0,min(int(x),self.rect.width-SIZE))
+        self.y = max(0,min(int(y),self.rect.height-SIZE))
+        # Changing anchors during a grab can remap the layer and lose the drag.
+        self.right = self.x > (self.rect.width-SIZE)/2
+        Layer.set_margin(self.win,Layer.Edge.LEFT,self.x)
+        Layer.set_margin(self.win,Layer.Edge.TOP,self.y)
+
+    def press(self,widget,e):
+        if e.button==3 and self.items:
+            return self.context(widget,e,next(iter(self.items)) if self.split else None)
+        if e.button==1 and not self.busy:
+            self.animate(105,.91,1)
+            self.drag = (e.x,e.y)
+            self.moved = False
+            GLib.timeout_add(20,self.follow_pointer,self.drag)
+
+    def follow_pointer(self,grab):
+        if self.drag is not grab:
+            return False
+        self.track(None)
+        return True
+
+    def track(self,e):
+        try:
+            px,py = cursor()
+            x,y = px-self.rect.x-self.drag[0],py-self.rect.y-self.drag[1]
+        except (OSError,ValueError,KeyError):
+            if e is None:
+                return
+            x,y = self.x+e.x-self.drag[0],self.y+e.y-self.drag[1]
+        if self.moved or (x-self.x)**2+(y-self.y)**2>25:
+            if not self.moved:
+                self.collapse()
+                self.animate(150,1.07,1)
+            self.moved = True
+            self.place(x,y)
+
+    def motion(self,widget,e):
+        if self.drag:
+            self.track(e)
+
+    def release(self,widget,e):
+        if e.button==1 and self.drag:
+            self.track(e)
+            self.drag = None
+            if self.moved:
+                self.target = self.destination(self.x,self.y)
+                self.save_position()
+                if getattr(self,"split",False): self.arrange()
+                self.animate(300,1,1,self.target)
+            elif self.split:
+                self.restore_single()
+            elif len(self.items)>1:
+                self.animate(180,1,1)
+                if self.panel:
+                    self.collapse()
+                else:
+                    self.expand()
+            elif self.items:
+                self.restore_single()
+
+    def restore_single(self):
+        self.busy = True
+        addr = next(iter(self.items))
+        self.animate(195,1.13,0,self.home,lambda:self.restore(addr))
+
+    def swipe_up(self):
+        if getattr(self,"wheel",None): self.wheel.close()
+        if not self.check():
+            return
+        if len(self.items)==1:
+            self.restore_single()
+        elif self.panel is None:
+            self.expand()
+
+    def check(self):
+        global THEME,BADGE_COLORS
+        palette = theme_palette()
+        if palette != THEME:
+            THEME = palette
+            BADGE_COLORS = palette[:2]
+            if self.panel is not None:
+                self.grid_css.load_from_data(theme_css())
+            if getattr(self,"wheel",None):
+                self.wheel.win.queue_draw()
+            self.canvas.queue_draw()
+            for win in self.satellites: win.queue_draw()
+            if self.panel is not None:
+                self.panel.queue_draw()
+        try:
+            clients = query("clients")
+            self.workspace_ids = {c["workspace"]["id"] for c in clients
+                                  if isinstance(c["workspace"].get("id"),int) and c["workspace"]["id"]>0}
+            hidden = {c["address"] for c in clients
+                      if c["workspace"]["name"]==PREFIX+c["address"]}
+        except (OSError,ValueError,subprocess.SubprocessError):
+            return True
+        removed = self.items.keys()-hidden
+        if removed:
+            for addr in removed:
+                del self.items[addr]
+            self.refresh()
+        return bool(self.items)
+
+    def add(self,c):
+        addr = c["address"]
+        if addr in self.items or location(addr)!=c["workspace"]["name"]:
+            return
+        icon = icon_for(c)
+        if not self.items:
+            try:
+                self.workspace_ids = {ws["id"] for ws in query("workspaces")
+                                      if isinstance(ws,dict) and isinstance(ws.get("id"),int) and ws["id"]>0}
+            except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+                self.workspace_ids = set()
+        self.items[addr] = (c,icon)
+        try:
+            if c.get("pinned"):
+                pin(addr,False)
+            move(addr,PREFIX+addr,False)
+        finally:
+            if c.get("pinned") and location(addr)==c["workspace"]["name"]:
+                pin(addr,True)
+            self.refresh()
+            self.drag = None
+            self.busy = True
+            if len(self.items)>1:
+                self.scale = .72
+            self.animate(320,1,1,self.target,self.ready)
+
+    def minimize_workspace(self,workspace,keep=None):
+        for client in candidates(workspace,keep):
+            try:
+                self.add(client)
+            except (OSError,ValueError,subprocess.SubprocessError):
+                continue
+
+    def restore_originals(self):
+        self.collapse()
+        for addr,(client,_) in list(self.items.items()):
+            try:
+                if location(addr)==PREFIX+addr:
+                    restore_client(client,False)
+            except (OSError,ValueError,subprocess.SubprocessError):
+                continue
+        self.check()
+
+    def receive(self,channel,condition):
+        try:
+            data = json.loads(channel.recv(65536))
+            if data.get("gesture")=="down" and getattr(self,"wheel",None):
+                self.wheel.close()
+            elif data.get("gesture")=="restore-window":
+                addr=data.get("target")
+                if addr in self.items:
+                    self.restore(addr)
+            elif data.get("gesture")=="restore-originals":
+                self.restore_originals()
+            elif data.get("gesture")=="minimize-all":
+                self.minimize_workspace(data["workspace_id"])
+            elif data.get("gesture")=="up":
+                self.swipe_up()
+            elif data.get("gesture")=="down" and self.panel is not None:
+                self.collapse()
+            elif data.get("address"):
+                self.add(data)
+        except (OSError,ValueError,subprocess.SubprocessError):
+            pass
+        return True
+
+    def start(self,channel):
+        try:
+            if self.win.get_mapped():
+                if hasattr(self,"batch_selected"):
+                    for client in self.batch_selected:
+                        try:self.add(client)
+                        except (OSError,ValueError,subprocess.SubprocessError):continue
+                    del self.batch_selected
+                elif hasattr(self,"batch_workspace"):
+                    self.minimize_workspace(self.batch_workspace,self.batch_keep)
+                else:
+                    self.add(self.initial)
+        finally:
+            if not self.items:
+                Gtk.main_quit()
+            else:
+                GLib.io_add_watch(channel.fileno(),GLib.PRIORITY_DEFAULT,GLib.IO_IN,
+                                  lambda fd,condition:self.receive(channel,condition))
+                GLib.timeout_add_seconds(2,self.check)
+        return False
+
+def candidates(workspace,keep=None):
+    # None means all normal desktops. Move each tab group via its visible member.
+    result = []
+    for c in query("clients"):
+        ws = c["workspace"]
+        if keep and (c["address"]==keep or keep in c.get("grouped",[])):
+            continue
+        if not c.get("mapped",True) or c.get("hidden") or (ws["name"]=="special" or ws["name"].startswith("special:")):
+            continue
+        if workspace is not None and (ws["id"]!=workspace or c.get("pinned")
+                                      or len(c.get("grouped",[]))>1):
+            continue
+        result.append(c)
+    return result
+
+def main():
+    if sys.argv[1:]==["--restore-all"]:
+        dest = query("activeworkspace")["id"]
+        for c in query("clients"):
+            if c["workspace"]["name"]==PREFIX+c["address"]:
+                move(c["address"],dest,False)
+        return
+    target=None
+    if sys.argv[1:2] in (["--minimize-window"],["--restore-window"]):
+        if len(sys.argv)!=3 or not re.fullmatch(r"0x[0-9a-fA-F]+",sys.argv[2]):
+            return
+        target=sys.argv[2]
+    single_restore=bool(target and sys.argv[1]=="--restore-window")
+    up = sys.argv[1:]==["--swipe-up"]
+    down = sys.argv[1:]==["--swipe-down"]
+    others = sys.argv[1:]==["--minimize-others"]
+    keep = (query("activewindow") or {}).get("address") if others else None
+    global_batch = others or sys.argv[1:]==["--minimize-everywhere"]
+    scoped = sys.argv[1:2]==["--minimize-workspace"]
+    if scoped and (len(sys.argv)!=3 or not sys.argv[2].isdigit() or int(sys.argv[2])<1):return
+    batch = scoped or global_batch or sys.argv[1:]==["--minimize-all"]
+    restore = sys.argv[1:]==["--restore-originals"]
+    if batch:
+        workspace = None if global_batch else query("activeworkspace")["id"]
+        if scoped:
+            if workspace!=int(sys.argv[2]):return
+            selected=[w for w in candidates(None) if w["workspace"].get("id")==workspace]
+        else:
+            selected = candidates(workspace,keep)
+        c = next(iter(selected),{})
+    elif single_restore:
+        c={}
+    elif target:
+        c=next((w for w in candidates(None) if w["address"]==target),{})
+    else:
+        c = {} if up or restore else query("activewindow")
+    if not batch and c and (c["workspace"]["name"].startswith("special:") or len(c.get("grouped",[]))>1):
+        c = {}
+    if not c and not (up or down or restore or single_restore):
+        return
+    if not Gtk.init_check()[0] or not Layer.is_supported():
+        raise RuntimeError("Wayland layer shell unavailable")
+    # A single session-scoped owner draws all minimized windows.
+    endpoint = os.path.join(os.environ["XDG_RUNTIME_DIR"],"hypr",
+                            os.environ["HYPRLAND_INSTANCE_SIGNATURE"],"bubble.sock")
+    import fcntl
+    with open(endpoint+".lock","a") as lock, socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as channel:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            if others or scoped:
+                # Existing owners accept individual windows. Never send an
+                # unfiltered global command when keeping the focused window.
+                for client in selected:
+                    channel.sendto(json.dumps(client).encode(),endpoint)
+                return
+            message = dict(c)
+            if batch:
+                message = {"gesture":"minimize-all","workspace_id":workspace}
+            elif single_restore:
+                message = {"gesture":"restore-window","target":target}
+            elif restore:
+                message = {"gesture":"restore-originals"}
+            elif up or down:
+                message["gesture"] = "up" if up else "down"
+            channel.sendto(json.dumps(message).encode(),endpoint)
+            return
+        if not c:
+            return
+        if os.path.exists(endpoint):
+            os.unlink(endpoint)
+        channel.bind(endpoint)
+        bubble = Bubble(c)
+        if scoped:
+            bubble.batch_selected=selected
+        elif batch:
+            bubble.batch_workspace = workspace
+            bubble.batch_keep = keep
+        GLib.timeout_add(65,bubble.start,channel)
+        try:
+            Gtk.main()
+        finally:
+            os.unlink(endpoint)
+            for addr,(item,_) in bubble.items.items():
+                if location(addr)==PREFIX+addr:
+                    restore_client(item,False)
+
+if __name__=="__main__":
+    main()
